@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build Windows release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'Zapret OS ${{ github.ref_name }}'
+          releaseBody: |
+            ## Zapret OS ${{ github.ref_name }}
+
+            Windows-сборка Zapret UI, созданная автоматически GitHub Actions.
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Upload portable executable and publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $installer = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe"
+          if (-not $installer) { throw "NSIS installer not found" }
+          $exe = "src-tauri/target/x86_64-pc-windows-msvc/release/zapret-gui.exe"
+          if (-not (Test-Path $exe)) { throw "Portable executable not found: $exe" }
+          Copy-Item $exe "zapret-os-portable.exe"
+          gh release upload "$env:RELEASE_TAG" "zapret-os-portable.exe" --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Failed to upload portable executable" }
+          gh release edit "$env:RELEASE_TAG" --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish release" }

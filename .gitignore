@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+
+# Rust / Tauri build output
+src-tauri/target/
+
+# Downloaded runtime core and local user data
+zapret-core/
+
+# Logs and OS metadata
+*.log
+.DS_Store
+Thumbs.db
+
+# Local environment and editor files
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# TypeScript incremental build cache
+*.tsbuildinfo
