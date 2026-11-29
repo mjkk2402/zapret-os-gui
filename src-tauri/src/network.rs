@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::{
     fs,
     io::Read,
-    net::IpAddr,
+    net::{IpAddr, ToSocketAddrs, TcpStream},
     path::{Component, Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -43,6 +43,45 @@ fn client() -> Result<reqwest::blocking::Client, String> {
         .user_agent("ZapretControl/0.1")
         .build()
         .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+pub struct DiagnoseResult {
+    pub host: String,
+    pub port: u16,
+    pub dns_ok: bool,
+    pub dns_error: Option<String>,
+    pub tcp_ok: bool,
+    pub tcp_error: Option<String>,
+    pub tls_ok: bool,
+    pub tls_error: Option<String>,
+    pub verdict: String,
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty() && host.len() <= 253 && !host.contains(|c: char| c.is_whitespace() || r"/\@:?#%".contains(c))
+        && host.split('.').all(|part| !part.is_empty() && part.len() <= 63 && !part.starts_with('-') && !part.ends_with('-'))
+}
+
+/// Runs the complete chain off the UI thread. TCP tries every resolved address within one 5s budget.
+#[tauri::command]
+pub async fn diagnose_chain(host: String, port: u16) -> Result<DiagnoseResult, String> {
+    if !valid_host(&host) { return Err("Некорректное имя узла: URL и управляющие символы запрещены".into()); }
+    if port == 0 { return Err("Порт должен быть от 1 до 65535".into()); }
+    tauri::async_runtime::spawn_blocking(move || {
+        let budget = Duration::from_secs(5);
+        let addresses: Vec<_> = match (host.as_str(), port).to_socket_addrs() {
+            Ok(addrs) => addrs.collect(),
+            Err(e) => return Ok(DiagnoseResult { host, port, dns_ok: false, dns_error: Some(e.to_string()), tcp_ok: false, tcp_error: Some("Пропущено: DNS не пройден".into()), tls_ok: false, tls_error: Some("Пропущено: DNS не пройден".into()), verdict: "Вероятна проблема DNS; TCP и TLS не проверялись.".into() }),
+        };
+        if addresses.is_empty() { return Ok(DiagnoseResult { host, port, dns_ok: false, dns_error: Some("DNS не вернул адресов".into()), tcp_ok: false, tcp_error: Some("Пропущено: DNS не вернул адресов".into()), tls_ok: false, tls_error: Some("Пропущено: DNS не вернул адресов".into()), verdict: "Вероятна проблема DNS; TCP и TLS не проверялись.".into() }); }
+        let started = Instant::now();
+        let mut tcp_error = None; let mut tcp_ok = false;
+        for address in addresses { let remaining = budget.saturating_sub(started.elapsed()); if remaining.is_zero() { tcp_error=Some("Истёк общий таймаут 5 секунд".into()); break; } match TcpStream::connect_timeout(&address, remaining) { Ok(_) => { tcp_ok=true; break; }, Err(e) => tcp_error=Some(format!("{address}: {e}")) } }
+        if !tcp_ok { let error=tcp_error.unwrap_or_else(|| "TCP не установлено".into()); return Ok(DiagnoseResult { host, port, dns_ok: true, dns_error: None, tcp_ok: false, tcp_error: Some(error), tls_ok: false, tls_error: Some("Пропущено: TCP не пройден".into()), verdict: "Вероятна проблема TCP/маршрута; TLS не проверялся.".into() }); }
+        let tls = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(12)).redirect(reqwest::redirect::Policy::none()).user_agent("ZapretControl/0.1").build().and_then(|client| client.get(format!("https://{host}:{port}/")).send());
+        match tls { Ok(response) => Ok(DiagnoseResult { host, port, dns_ok: true, dns_error: None, tcp_ok: true, tcp_error: None, tls_ok: true, tls_error: None, verdict: format!("Цепочка DNS → TCP → TLS прошла; HTTP {} получен без follow redirect.", response.status()) }), Err(e) => Ok(DiagnoseResult { host, port, dns_ok: true, dns_error: None, tcp_ok: true, tcp_error: None, tls_ok: false, tls_error: Some(e.to_string()), verdict: "DNS и TCP успешны; ошибка TLS/HTTP не доказывает блокировку.".into() }) }
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// HTTPS handshake and HTTP response time, not ICMP. An HTTP error is not success.

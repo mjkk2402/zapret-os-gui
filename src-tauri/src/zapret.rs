@@ -3,16 +3,83 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{Mutex, atomic::{AtomicBool, Ordering}},
 };
 use tauri::{AppHandle, Emitter, State};
 
 #[derive(Default)]
 pub struct ZapretState {
     pub operation: Mutex<()>,
+    pub watchdog_enabled: AtomicBool,
+    pub shutting_down: AtomicBool,
+    pub watchdog_spec: Mutex<Option<WatchdogSpec>>,
     pub child: Mutex<Option<Child>>,
     pub game_filter: Mutex<String>,
     pub ipset_filter: Mutex<String>,
+}
+
+#[derive(Clone)]
+pub struct WatchdogSpec {
+    pub bin_dir: PathBuf,
+    pub args: Vec<String>,
+    pub strategy: String,
+}
+
+#[tauri::command]
+pub fn get_watchdog_enabled(state: State<'_, ZapretState>) -> bool {
+    state.watchdog_enabled.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+pub fn set_watchdog_enabled(app: AppHandle, state: State<'_, ZapretState>, enabled: bool) -> Result<bool, String> {
+    let _operation = state.operation.lock().map_err(|_| "РћС€РёР±РєР° Р±Р»РѕРєРёСЂРѕРІРєРё watchdog".to_string())?;
+    state.watchdog_enabled.store(enabled, Ordering::SeqCst);
+    log(&app, if enabled { "Watchdog РІРєР»СЋС‡С‘РЅ" } else { "Watchdog РІС‹РєР»СЋС‡РµРЅ" }, "info");
+    Ok(enabled)
+}
+
+pub fn start_watchdog(app: AppHandle) {
+    std::thread::spawn(move || {
+        use tauri::Manager;
+        let mut next_attempt = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let state = app.state::<ZapretState>();
+            if state.shutting_down.load(Ordering::SeqCst) { break; }
+            if !state.watchdog_enabled.load(Ordering::SeqCst) { continue; }
+            let _operation = match state.operation.try_lock() { Ok(lock) => lock, Err(_) => continue };
+            if state.shutting_down.load(Ordering::SeqCst) || !state.watchdog_enabled.load(Ordering::SeqCst) { continue; }
+            let spec = match state.watchdog_spec.lock() { Ok(spec) => spec.clone(), Err(_) => continue };
+            let Some(spec) = spec else { continue };
+            let mut child = match state.child.lock() { Ok(child) => child, Err(_) => continue };
+            if let Some(process) = child.as_mut() {
+                match process.try_wait() {
+                    Ok(None) => continue,
+                    Ok(Some(status)) => { log(&app, format!("Watchdog: winws PID {} Р·Р°РІРµСЂС€РёР»СЃСЏ: {status}", process.id()), "warn"); child.take(); },
+                    Err(error) => { log(&app, format!("Watchdog: РѕС€РёР±РєР° РїСЂРѕРІРµСЂРєРё РїСЂРѕС†РµСЃСЃР°: {error}"), "error"); continue; }
+                }
+            }
+            if std::time::Instant::now() < next_attempt { continue; }
+            next_attempt = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            log(&app, format!("Watchdog: РїРµСЂРµР·Р°РїСѓСЃРє СЃС‚СЂР°С‚РµРіРёРё {}", spec.strategy), "warn");
+            let mut command = Command::new(spec.bin_dir.join("winws.exe"));
+            command.args(&spec.args).current_dir(&spec.bin_dir)
+                .env("PATH", format!("{};{}", spec.bin_dir.display(), std::env::var("PATH").unwrap_or_default()))
+                .stdin(Stdio::null());
+            crate::process_logs::pipe_output(&mut command);
+            #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
+            match command.spawn() {
+                Ok(mut process) => {
+                    let pid = process.id();
+                    match crate::process_logs::attach(&app, &mut process) {
+                        Ok(_capture) => { *child = Some(process); crate::tray::update_tray_icon(&app, true); log(&app, format!("Watchdog: winws РїРµСЂРµР·Р°РїСѓС‰РµРЅ, PID {pid}"), "ok"); },
+                        Err(error) => { let _ = process.kill(); let _ = process.wait(); log(&app, format!("Watchdog: РѕС€РёР±РєР° Р¶СѓСЂРЅР°Р»РёСЂРѕРІР°РЅРёСЏ: {error}"), "error"); }
+                    }
+                },
+                Err(error) => log(&app, format!("Watchdog: РѕС€РёР±РєР° Р·Р°РїСѓСЃРєР°: {error}"), "error"),
+            }
+        }
+    });
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -73,7 +140,7 @@ fn save_mode(root: &Path, file: &str, value: &str) -> Result<(), String> {
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("Не удалось создать {}: {e}", parent.display()))?;
+            .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕР·РґР°С‚СЊ {}: {e}", parent.display()))?;
     }
     let nonce = format!(
         "{}-{}",
@@ -88,7 +155,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         path.file_name().and_then(|x| x.to_str()).unwrap_or("file"),
         nonce
     ));
-    fs::write(&temp, bytes).map_err(|e| format!("Не удалось записать {}: {e}", temp.display()))?;
+    fs::write(&temp, bytes).map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РїРёСЃР°С‚СЊ {}: {e}", temp.display()))?;
 
     // Windows does not allow rename(temp, existing). Move the old file aside,
     // install the complete temp file, and restore the old file if installation fails.
@@ -102,7 +169,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         if let Err(error) = fs::rename(path, &displaced) {
             let _ = fs::remove_file(&temp);
             return Err(format!(
-                "Не удалось подготовить замену {}: {error}",
+                "РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕРґРіРѕС‚РѕРІРёС‚СЊ Р·Р°РјРµРЅСѓ {}: {error}",
                 path.display()
             ));
         }
@@ -112,7 +179,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         if had_old {
             let _ = fs::rename(&displaced, path);
         }
-        return Err(format!("Не удалось заменить {}: {error}", path.display()));
+        return Err(format!("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РјРµРЅРёС‚СЊ {}: {error}", path.display()));
     }
     if had_old {
         let _ = fs::remove_file(&displaced);
@@ -125,7 +192,7 @@ fn sync_game_filter(root: &Path, mode: &str) -> Result<(), String> {
     if mode == "all" {
         atomic_write(&marker, b"mode=all\n")
     } else if marker.exists() {
-        fs::remove_file(&marker).map_err(|e| format!("Не удалось отключить Game Filter: {e}"))
+        fs::remove_file(&marker).map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєР»СЋС‡РёС‚СЊ Game Filter: {e}"))
     } else {
         Ok(())
     }
@@ -138,7 +205,7 @@ fn ipset_kind(data: &str) -> Result<&'static str, String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect();
     if entries.is_empty() {
-        return Err("ipset-all.txt пуст; режим не определён".into());
+        return Err("ipset-all.txt РїСѓСЃС‚; СЂРµР¶РёРј РЅРµ РѕРїСЂРµРґРµР»С‘РЅ".into());
     }
     if entries.len() == 1 && entries[0] == "0.0.0.0/0" {
         return Ok("any");
@@ -164,7 +231,7 @@ fn sync_ipset(root: &Path, mode: &str) -> Result<(), String> {
             if !backup.exists() {
                 if dest.exists() {
                     fs::copy(&dest, &backup)
-                        .map_err(|e| format!("Не удалось сохранить резервную копию IPSet: {e}"))?;
+                        .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕС…СЂР°РЅРёС‚СЊ СЂРµР·РµСЂРІРЅСѓСЋ РєРѕРїРёСЋ IPSet: {e}"))?;
                 }
             }
             atomic_write(&dest, replacement)
@@ -172,25 +239,25 @@ fn sync_ipset(root: &Path, mode: &str) -> Result<(), String> {
         "loaded" => {
             if backup.exists() {
                 let bytes = fs::read(&backup)
-                    .map_err(|e| format!("Не удалось прочитать резервную копию IPSet: {e}"))?;
+                    .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ СЂРµР·РµСЂРІРЅСѓСЋ РєРѕРїРёСЋ IPSet: {e}"))?;
                 if ipset_kind(
                     std::str::from_utf8(&bytes)
-                        .map_err(|_| "Резервная копия IPSet не является UTF-8".to_string())?,
+                        .map_err(|_| "Р РµР·РµСЂРІРЅР°СЏ РєРѕРїРёСЏ IPSet РЅРµ СЏРІР»СЏРµС‚СЃСЏ UTF-8".to_string())?,
                 )? != "loaded"
                 {
-                    return Err("Резервная копия IPSet не содержит исходный список".into());
+                    return Err("Р РµР·РµСЂРІРЅР°СЏ РєРѕРїРёСЏ IPSet РЅРµ СЃРѕРґРµСЂР¶РёС‚ РёСЃС…РѕРґРЅС‹Р№ СЃРїРёСЃРѕРє".into());
                 }
                 atomic_write(&dest, &bytes)?;
                 fs::remove_file(&backup)
-                    .map_err(|e| format!("Не удалось удалить резервную копию IPSet: {e}"))?;
+                    .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ СѓРґР°Р»РёС‚СЊ СЂРµР·РµСЂРІРЅСѓСЋ РєРѕРїРёСЋ IPSet: {e}"))?;
             } else if !dest.exists()
                 || ipset_kind(&fs::read_to_string(&dest).map_err(|e| e.to_string())?)? != "loaded"
             {
-                return Err("Исходный список IPSet не найден для восстановления".into());
+                return Err("РСЃС…РѕРґРЅС‹Р№ СЃРїРёСЃРѕРє IPSet РЅРµ РЅР°Р№РґРµРЅ РґР»СЏ РІРѕСЃСЃС‚Р°РЅРѕРІР»РµРЅРёСЏ".into());
             }
             Ok(())
         }
-        _ => Err("Недопустимый режим IPSet Filter".into()),
+        _ => Err("РќРµРґРѕРїСѓСЃС‚РёРјС‹Р№ СЂРµР¶РёРј IPSet Filter".into()),
     }
 }
 
@@ -230,7 +297,7 @@ fn game_filter_values(root: &Path, gui_mode: &str) -> Result<(String, String, St
             .to_string();
             return Ok((v.clone(), v.clone(), v));
         }
-        Err(e) => return Err(format!("Не удалось прочитать {}: {e}", path.display())),
+        Err(e) => return Err(format!("РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ {}: {e}", path.display())),
     };
     let (mut mode, mut tcp, mut udp) = (
         "disabled".to_string(),
@@ -265,7 +332,7 @@ fn game_filter_values(root: &Path, gui_mode: &str) -> Result<(String, String, St
             }
             _ => {
                 return Err(format!(
-                    "Неподдерживаемая запись game_filter.enabled: {line}"
+                    "РќРµРїРѕРґРґРµСЂР¶РёРІР°РµРјР°СЏ Р·Р°РїРёСЃСЊ game_filter.enabled: {line}"
                 ))
             }
         }
@@ -276,7 +343,7 @@ fn game_filter_values(root: &Path, gui_mode: &str) -> Result<(String, String, St
         "tcp" => (tcp.clone(), tcp, disabled),
         "udp" => (udp.clone(), disabled, udp),
         "disabled" => (disabled.clone(), disabled.clone(), disabled),
-        _ => return Err(format!("Неподдерживаемый Game Filter mode: {mode}")),
+        _ => return Err(format!("РќРµРїРѕРґРґРµСЂР¶РёРІР°РµРјС‹Р№ Game Filter mode: {mode}")),
     })
 }
 
@@ -295,10 +362,10 @@ fn expand_batch_vars(
             rest = &tail[4..];
             continue;
         }
-        let end = tail.find('%').ok_or("Незавершённая переменная BAT")?;
+        let end = tail.find('%').ok_or("РќРµР·Р°РІРµСЂС€С‘РЅРЅР°СЏ РїРµСЂРµРјРµРЅРЅР°СЏ BAT")?;
         let name = &tail[..end];
         let value = vars.get(&name.to_ascii_lowercase())
-            .ok_or_else(|| format!("???Незавершённая переменная BAT: %{name}%"))?;
+            .ok_or_else(|| format!("???РќРµР·Р°РІРµСЂС€С‘РЅРЅР°СЏ РїРµСЂРµРјРµРЅРЅР°СЏ BAT: %{name}%"))?;
         out.push_str(value);
         rest = &tail[end + 1..];
     }
@@ -308,7 +375,7 @@ fn expand_batch_vars(
 
 /// Create missing list files only; never truncate existing user data.
 pub fn ensure_user_lists(lists_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(lists_dir).map_err(|e| format!("Не удалось создать lists: {e}"))?;
+    fs::create_dir_all(lists_dir).map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕР·РґР°С‚СЊ lists: {e}"))?;
     for name in ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt"] {
         create_missing_list(&lists_dir.join(name), false)?;
     }
@@ -320,7 +387,7 @@ pub(crate) fn create_missing_list(path: &Path, sentinel: bool) -> Result<(), Str
     match fs::OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => { if sentinel { file.write_all(b"203.0.113.113/32\n").map_err(|e| e.to_string())?; } Ok(()) },
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => Ok(()),
-        Err(e) => Err(format!("Не удалось создать список {}: {e}", path.display())),
+        Err(e) => Err(format!("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕР·РґР°С‚СЊ СЃРїРёСЃРѕРє {}: {e}", path.display())),
     }
 }
 
@@ -352,7 +419,7 @@ pub fn parse_strategy_args(
     ipset: &str,
 ) -> Result<Vec<String>, String> {
     let raw =
-        fs::read_to_string(file).map_err(|e| format!("Не удалось прочитать стратегию: {e}"))?;
+        fs::read_to_string(file).map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ СЃС‚СЂР°С‚РµРіРёСЋ: {e}"))?;
     parse_strategy_text(&raw, root, game, ipset)
 }
 fn parse_strategy_text(
@@ -362,7 +429,7 @@ fn parse_strategy_text(
     ipset: &str,
 ) -> Result<Vec<String>, String> {
     if !["disabled", "all"].contains(&game) || !["loaded", "none", "any"].contains(&ipset) {
-        return Err("Неизвестный режим фильтра".into());
+        return Err("РќРµРёР·РІРµСЃС‚РЅС‹Р№ СЂРµР¶РёРј С„РёР»СЊС‚СЂР°".into());
     }
     let (legacy, tcp, udp) = game_filter_values(root, game)?;
     // Interpret only simple SET assignments, never execute the batch file. Values
@@ -391,17 +458,17 @@ fn parse_strategy_text(
                 let assignment = if assignment.starts_with('"') && assignment.ends_with('"') && assignment.len() >= 2 {
                     &assignment[1..assignment.len()-1]
                 } else { assignment };
-                let (name, value) = assignment.split_once('=').ok_or("Некорректное выражение SET")?;
+                let (name, value) = assignment.split_once('=').ok_or("РќРµРєРѕСЂСЂРµРєС‚РЅРѕРµ РІС‹СЂР°Р¶РµРЅРёРµ SET")?;
                 let name = name.trim().to_ascii_lowercase();
                 if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-                    return Err("Некорректное имя переменной BAT".into());
+                    return Err("РќРµРєРѕСЂСЂРµРєС‚РЅРѕРµ РёРјСЏ РїРµСЂРµРјРµРЅРЅРѕР№ BAT".into());
                 }
                 // Filter variables come exclusively from validated application state.
                 if matches!(name.as_str(), "gamefilter" | "gamefiltertcp" | "gamefilterudp" | "ipsetfilter") {
-                    return Err(format!("Нельзя переопределять переменную фильтра: {name}"));
+                    return Err(format!("РќРµР»СЊР·СЏ РїРµСЂРµРѕРїСЂРµРґРµР»СЏС‚СЊ РїРµСЂРµРјРµРЅРЅСѓСЋ С„РёР»СЊС‚СЂР°: {name}"));
                 }
                 if value.contains(['!', '^', '&', '|', '>', '<', '"']) {
-                    return Err("Неподдерживаемая конструкция SET".into());
+                    return Err("РќРµРїРѕРґРґРµСЂР¶РёРІР°РµРјР°СЏ РєРѕРЅСЃС‚СЂСѓРєС†РёСЏ SET".into());
                 }
                 let value = expand_batch_vars(value, &vars, &base)?;
                 vars.insert(name, value);
@@ -421,7 +488,7 @@ fn parse_strategy_text(
         if !continued { break; }
     }
     if !collecting || continued {
-        return Err("Команда winws не найдена или обрывается".into());
+        return Err("РљРѕРјР°РЅРґР° winws РЅРµ РЅР°Р№РґРµРЅР° РёР»Рё РѕР±СЂС‹РІР°РµС‚СЃСЏ".into());
     }
     let exe_end = logical.to_ascii_lowercase().find("winws.exe")
         .ok_or("winws.exe not found")? + "winws.exe".len();
@@ -430,7 +497,7 @@ fn parse_strategy_text(
     // trusted filesystem path substituted afterwards.
     let checked = argument_line.replace("^!", "");
     if checked.contains(['!', '^', '&', '|', '>', '<']) {
-        return Err("Неподдерживаемая конструкция BAT".into());
+        return Err("РќРµРїРѕРґРґРµСЂР¶РёРІР°РµРјР°СЏ РєРѕРЅСЃС‚СЂСѓРєС†РёСЏ BAT".into());
     }
     let argument_line = argument_line.replace("^!", "!");
     let expanded = expand_batch_vars(&argument_line, &vars, &base)?;
@@ -449,13 +516,13 @@ fn parse_strategy_text(
         }
     }
     if quoted {
-        return Err("Незакрытая кавычка BAT".into());
+        return Err("РќРµР·Р°РєСЂС‹С‚Р°СЏ РєР°РІС‹С‡РєР° BAT".into());
     }
     if !token.is_empty() {
         args.push(token);
     }
     if args.is_empty() || args.iter().any(|x| !x.starts_with("--")) {
-        return Err("Неподдерживаемые аргументы BAT".into());
+        return Err("РќРµРїРѕРґРґРµСЂР¶РёРІР°РµРјС‹Рµ Р°СЂРіСѓРјРµРЅС‚С‹ BAT".into());
     }
     // Flowseal switches IPSet modes by changing file content, not arguments.
     if args
@@ -463,11 +530,11 @@ fn parse_strategy_text(
         .any(|x| x.to_ascii_lowercase().contains("ipset-all.txt"))
     {
         let data = fs::read_to_string(root.join("lists").join("ipset-all.txt"))
-            .map_err(|e| format!("Не удалось прочитать ipset-all.txt: {e}"))?;
+            .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ ipset-all.txt: {e}"))?;
         let actual = ipset_kind(&data)?;
         if actual != ipset {
             return Err(format!(
-                "IPSet: выбран {ipset}, содержимое файла соответствует {actual}"
+                "IPSet: РІС‹Р±СЂР°РЅ {ipset}, СЃРѕРґРµСЂР¶РёРјРѕРµ С„Р°Р№Р»Р° СЃРѕРѕС‚РІРµС‚СЃС‚РІСѓРµС‚ {actual}"
             ));
         }
     }
@@ -584,7 +651,7 @@ pub fn ensure_bin_dependencies(root: &Path) -> Result<PathBuf, String> {
     let bin_dir = root.join("bin");
     let required = ["winws.exe", "cygwin1.dll", "WinDivert.dll", "WinDivert64.sys"];
     let missing: Vec<_> = required.iter().filter(|name| !bin_dir.join(name).is_file()).copied().collect();
-    if !missing.is_empty() { return Err(format!("В zapret-core\\bin отсутствуют: {}. Нажмите «Обновить ядро» и повторите.", missing.join(", "))); }
+    if !missing.is_empty() { return Err(format!("Р’ zapret-core\\bin РѕС‚СЃСѓС‚СЃС‚РІСѓСЋС‚: {}. РќР°Р¶РјРёС‚Рµ В«РћР±РЅРѕРІРёС‚СЊ СЏРґСЂРѕВ» Рё РїРѕРІС‚РѕСЂРёС‚Рµ.", missing.join(", "))); }
     Ok(bin_dir)
 }
 
@@ -610,13 +677,13 @@ pub fn set_filter_state(
     game_filter: String,
     ipset_filter: String,
 ) -> Result<FilterState, String> {
-    let _operation = state.operation.try_lock().map_err(|_| "Другая операция ядра уже выполняется".to_string())?;
+    let _operation = state.operation.try_lock().map_err(|_| "Р”СЂСѓРіР°СЏ РѕРїРµСЂР°С†РёСЏ СЏРґСЂР° СѓР¶Рµ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ".to_string())?;
     let root = crate::commands::core_path(&app);
     if !["disabled", "all"].contains(&game_filter.as_str()) {
-        return Err("Недопустимый режим Game Filter".into());
+        return Err("РќРµРґРѕРїСѓСЃС‚РёРјС‹Р№ СЂРµР¶РёРј Game Filter".into());
     }
     if !["loaded", "none", "any"].contains(&ipset_filter.as_str()) {
-        return Err("Недопустимый режим IPSet Filter".into());
+        return Err("РќРµРґРѕРїСѓСЃС‚РёРјС‹Р№ СЂРµР¶РёРј IPSet Filter".into());
     }
     let current = filters(&root, &state);
     if current.ipset_filter != ipset_filter { sync_ipset(&root, &ipset_filter)?; }
@@ -644,7 +711,16 @@ pub fn start_zapret(
     let _operation = state
         .operation
         .try_lock()
-        .map_err(|_| "Другая операция управления процессом уже выполняется".to_string())?;
+        .map_err(|_| "Р”СЂСѓРіР°СЏ РѕРїРµСЂР°С†РёСЏ СѓРїСЂР°РІР»РµРЅРёСЏ РїСЂРѕС†РµСЃСЃРѕРј СѓР¶Рµ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ".to_string())?;
+    {
+        let mut guard = state.child.lock().map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ РїСЂРѕС†РµСЃСЃР°".to_string())?;
+        if let Some(child) = guard.as_mut() {
+            if child.try_wait().map_err(|e| format!("РћС€РёР±РєР° РїСЂРѕРІРµСЂРєРё РїСЂРѕС†РµСЃСЃР°: {e}"))?.is_none() {
+                return Err("РџСЂРѕС†РµСЃСЃ winws СѓР¶Рµ Р·Р°РїСѓС‰РµРЅ".to_string());
+            }
+        }
+    }
+    *state.watchdog_spec.lock().map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ watchdog".to_string())? = None;
     let root = crate::commands::core_path(&app);
     let lists = root.join("lists");
     ensure_user_lists(&lists)?;
@@ -652,7 +728,7 @@ pub fn start_zapret(
     let mode = filters(&root, &state);
     let file = root.join(&strategy);
     if !file.exists() {
-        return Err(format!("Стратегия не найдена: {strategy}"));
+        return Err(format!("РЎС‚СЂР°С‚РµРіРёСЏ РЅРµ РЅР°Р№РґРµРЅР°: {strategy}"));
     }
     let args = parse_strategy_args(&file, &root, &mode.game_filter, &mode.ipset_filter)?;
     ensure_argument_lists(&lists, &args)?;
@@ -662,16 +738,17 @@ pub fn start_zapret(
         let mut guard = state
             .child
             .lock()
-            .map_err(|_| "Ошибка состояния процесса".to_string())?;
+            .map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ РїСЂРѕС†РµСЃСЃР°".to_string())?;
         if let Some(mut old) = guard.take() {
             let _ = old.kill();
             let _ = old.wait();
+            crate::tray::update_tray_icon(&app, false);
         }
     }
-    log(&app, format!("Запуск winws.exe: {strategy}"), "info");
+    log(&app, format!("Р—Р°РїСѓСЃРє winws.exe: {strategy}"), "info");
     let mut command = Command::new(exe);
     command
-        .args(args)
+        .args(&args)
         .current_dir(&bin_dir)
         .env("PATH", format!("{};{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default()))
         .stdin(Stdio::null());
@@ -683,7 +760,7 @@ pub fn start_zapret(
     }
     let mut child = command
         .spawn()
-        .map_err(|e| format!("Не удалось запустить winws.exe: {e}"))?;
+        .map_err(|e| format!("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РїСѓСЃС‚РёС‚СЊ winws.exe: {e}"))?;
     let pid = child.id();
     let capture = match crate::process_logs::attach(&app, &mut child) {
         Ok(capture) => capture,
@@ -692,7 +769,9 @@ pub fn start_zapret(
     *state
         .child
         .lock()
-        .map_err(|_| "Ошибка состояния процесса".to_string())? = Some(child);
+        .map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ РїСЂРѕС†РµСЃСЃР°".to_string())? = Some(child);
+    crate::tray::update_tray_icon(&app, true);
+    *state.watchdog_spec.lock().map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ watchdog".to_string())? = Some(WatchdogSpec { bin_dir, args, strategy });
     let monitor_app = app.clone();
     std::thread::spawn(move || {
         use tauri::Manager;
@@ -702,15 +781,15 @@ pub fn start_zapret(
             let mut guard = match state.child.lock() { Ok(guard) => guard, Err(_) => break };
             match guard.as_mut() {
                 Some(child) if child.id() == pid => match child.try_wait() {
-                    Ok(Some(status)) => { guard.take(); drop(guard); capture.clone().join(); crate::process_logs::report_exit(&monitor_app, pid, &status); let lines = capture.snapshot(); for line in lines.iter().rev().take(8).rev() { log(&monitor_app, format!("[{}] {}", line.stream, line.message), "warn"); } break; }
+                    Ok(Some(status)) => { guard.take(); drop(guard); crate::tray::update_tray_icon(&monitor_app, false); capture.clone().join(); crate::process_logs::report_exit(&monitor_app, pid, &status); let lines = capture.snapshot(); for line in lines.iter().rev().take(8).rev() { log(&monitor_app, format!("[{}] {}", line.stream, line.message), "warn"); } break; }
                     Ok(None) => {},
-                    Err(error) => { log(&monitor_app, format!("Ошибка проверки winws PID {pid}: {error}"), "warn"); break; }
+                    Err(error) => { log(&monitor_app, format!("РћС€РёР±РєР° РїСЂРѕРІРµСЂРєРё winws PID {pid}: {error}"), "warn"); break; }
                 },
                 _ => break,
             }
         }
     });
-    log(&app, format!("winws.exe активен, PID {pid}"), "ok");
+    log(&app, format!("winws.exe Р°РєС‚РёРІРµРЅ, PID {pid}"), "ok");
     Ok(RuntimeStatus {
         active: true,
         pid: Some(pid),
@@ -721,16 +800,18 @@ pub fn stop_zapret(app: AppHandle, state: State<'_, ZapretState>) -> Result<Runt
     let _operation = state
         .operation
         .try_lock()
-        .map_err(|_| "Другая операция управления процессом уже выполняется".to_string())?;
+        .map_err(|_| "Р”СЂСѓРіР°СЏ РѕРїРµСЂР°С†РёСЏ СѓРїСЂР°РІР»РµРЅРёСЏ РїСЂРѕС†РµСЃСЃРѕРј СѓР¶Рµ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ".to_string())?;
+    *state.watchdog_spec.lock().map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ watchdog".to_string())? = None;
     let mut guard = state
         .child
         .lock()
-        .map_err(|_| "Ошибка состояния процесса".to_string())?;
+        .map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ РїСЂРѕС†РµСЃСЃР°".to_string())?;
     if let Some(mut child) = guard.take() {
         let pid = child.id();
         let _ = child.kill();
         let _ = child.wait();
-        log(&app, format!("winws.exe остановлен, PID {pid}"), "warn");
+        crate::tray::update_tray_icon(&app, false);
+        log(&app, format!("winws.exe РѕСЃС‚Р°РЅРѕРІР»РµРЅ, PID {pid}"), "warn");
     }
     Ok(RuntimeStatus {
         active: false,
@@ -742,7 +823,7 @@ pub fn get_runtime_status(state: State<'_, ZapretState>) -> Result<RuntimeStatus
     let mut guard = state
         .child
         .lock()
-        .map_err(|_| "Ошибка состояния процесса".to_string())?;
+        .map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ РїСЂРѕС†РµСЃСЃР°".to_string())?;
     if let Some(child) = guard.as_mut() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
             return Ok(RuntimeStatus {
@@ -777,9 +858,9 @@ pub fn get_lists(app: AppHandle) -> Result<Vec<ListFile>, String> {
 }
 #[tauri::command]
 pub fn save_list(app: AppHandle, state: State<'_, ZapretState>, name: String, content: String) -> Result<(), String> {
-    let _operation = state.operation.try_lock().map_err(|_| "Другая операция ядра уже выполняется".to_string())?;
+    let _operation = state.operation.try_lock().map_err(|_| "Р”СЂСѓРіР°СЏ РѕРїРµСЂР°С†РёСЏ СЏРґСЂР° СѓР¶Рµ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ".to_string())?;
     if !LISTS.contains(&name.as_str()) {
-        return Err("Недопустимый файл списка".into());
+        return Err("РќРµРґРѕРїСѓСЃС‚РёРјС‹Р№ С„Р°Р№Р» СЃРїРёСЃРєР°".into());
     }
     let root = crate::commands::core_path(&app).join("lists");
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;

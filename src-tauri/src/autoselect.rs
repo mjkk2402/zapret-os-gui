@@ -67,6 +67,7 @@ fn run(app: AppHandle) -> Result<AutoSelectResult, String> {
             guard.take();
         }
     }
+    *state.watchdog_spec.lock().map_err(|_| "Ошибка состояния watchdog".to_string())? = None;
     let root = commands::core_path(&app);
     let lists = root.join("lists");
     zapret::ensure_user_lists(&lists)?;
@@ -113,7 +114,7 @@ fn run(app: AppHandle) -> Result<AutoSelectResult, String> {
         }
         let mut command = Command::new(&exe);
         command
-            .args(args)
+            .args(&args)
             .current_dir(&bin_dir)
             .env("PATH", format!("{};{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default()))
             .stdin(Stdio::null())
@@ -185,6 +186,8 @@ fn run(app: AppHandle) -> Result<AutoSelectResult, String> {
             let child = test.0.take().unwrap();
             let pid = child.id();
             *guard = Some(child);
+            crate::tray::update_tray_icon(&app, true);
+            *state.watchdog_spec.lock().map_err(|_| "Ошибка состояния watchdog".to_string())? = Some(zapret::WatchdogSpec { bin_dir: bin_dir.clone(), args: args.clone(), strategy: strategy.clone() });
             log(
                 &app,
                 format!("Выбрана стратегия {strategy}, PID {pid}"),

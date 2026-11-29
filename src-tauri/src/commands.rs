@@ -93,6 +93,7 @@ pub fn download_or_update_core(
         let (version, bytes) = github::release_download(&root)?;
         emit_log(&app, format!("Релиз {version} загружен ({} КБ).", bytes.len() / 1024), "info");
 
+        *zapret.watchdog_spec.lock().map_err(|_| "Watchdog state lock failed".to_string())? = None;
         // Do not hold the child mutex while waiting for the SCM.
         {
             let mut guard = zapret.child.lock().map_err(|_| "Ошибка состояния процесса".to_string())?;

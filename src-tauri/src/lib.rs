@@ -18,6 +18,7 @@ pub fn run() {
         .manage(tg_proxy::TgProxyState::default())
         .setup(|app| {
             tray::setup(app)?;
+            zapret::start_watchdog(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -29,10 +30,13 @@ pub fn run() {
             zapret::start_zapret,
             zapret::stop_zapret,
             zapret::get_runtime_status,
+            zapret::get_watchdog_enabled,
+            zapret::set_watchdog_enabled,
             zapret::get_lists,
             zapret::save_list,
             autoselect::auto_select_strategy,
             network::measure_ping,
+            network::diagnose_chain,
             network::update_ipset,
             network::flush_dns,
             network::clear_discord_cache,
@@ -52,8 +56,9 @@ pub fn run() {
                 // stop only the Child retained in ZapretState. No process lookup
                 // by name is performed, so service/foreign winws instances stay
                 // untouched.
-                tray::shutdown(app_handle);
                 use tauri::Manager;
+                app_handle.state::<zapret::ZapretState>().shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                tray::shutdown(app_handle);
                 tg_proxy::shutdown(&app_handle.state::<tg_proxy::TgProxyState>());
             }
         });
