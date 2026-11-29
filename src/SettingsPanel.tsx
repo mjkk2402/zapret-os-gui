@@ -1,9 +1,24 @@
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Server, Trash2, RefreshCw, Globe2 } from 'lucide-react';
+import { Server, Trash2, RefreshCw, Globe2, Download, LoaderCircle, RefreshCcw } from 'lucide-react';
 
-type Props = { strategy: string; log: (message: string, kind?: 'ok' | 'warn') => void };
-export default function SettingsPanel({ strategy, log }: Props) {
+type UpdateState = {
+  version: string;
+  currentVersion?: string;
+  progress?: number;
+};
+type Props = {
+  strategy: string;
+  log: (message: string, kind?: 'ok' | 'warn') => void;
+  update: UpdateState | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  updateError: string | null;
+  updateMessage: string | null;
+  onCheckUpdate: () => void;
+  onInstallUpdate: () => void;
+};
+export default function SettingsPanel({ strategy, log, update, checkingUpdate, installingUpdate, updateError, updateMessage, onCheckUpdate, onInstallUpdate }: Props) {
   const [busy, setBusy] = useState(false);
   const run = async (command: string, args?: Record<string, unknown>) => {
     setBusy(true);
@@ -17,5 +32,19 @@ export default function SettingsPanel({ strategy, log }: Props) {
     <button disabled={busy} onClick={() => void run('clear_discord_cache')}><Trash2 size={17}/><b>Очистить кэш Discord</b><small>Cache, Code Cache, GPUCache</small></button>
     <button disabled={busy} onClick={() => void run('flush_dns')}><RefreshCw size={17}/><b>Сбросить DNS-кэш</b><small>ipconfig /flushdns</small></button>
     <button disabled={busy} onClick={() => void run('update_ipset')}><Globe2 size={17}/><b>Обновить IPSet</b><small>Загрузить список адресов</small></button>
-  </div>{busy && <p>Выполняется операция…</p>}</section>;
+  </div>
+  <div className={`update-card ${update ? 'update-ready' : ''}`}>
+    <div className="update-card-icon">{installingUpdate ? <LoaderCircle className="spin" size={18}/> : <Download size={18}/>}</div>
+    <div className="update-card-copy">
+      <b>{update ? `Доступна версия ${update.version}` : 'Обновления приложения'}</b>
+      <small>{update ? `Текущая версия: ${update.currentVersion ?? 'установлена'}` : 'Проверка новой версии GUI через GitHub Releases'}</small>
+      {installingUpdate && <div className="update-progress">{update?.progress !== undefined && <i style={{ width: `${update.progress}%` }}/>}<span>{update?.progress !== undefined ? `${update.progress}% · ` : ''}загрузка и установка</span></div>}
+      {updateMessage && <span className="update-message" role="status">{updateMessage}</span>}
+      {updateError && <span className="update-error" role="alert">{updateError}</span>}
+    </div>
+    <button className="update-action" disabled={checkingUpdate || installingUpdate} onClick={update ? onInstallUpdate : onCheckUpdate}>
+      {checkingUpdate ? <><LoaderCircle className="spin" size={14}/> Проверка…</> : installingUpdate ? 'Установка…' : update ? <><RefreshCcw size={14}/> Скачать и перезапустить</> : <><RefreshCw size={14}/> Проверить обновления GUI</>}
+    </button>
+  </div>
+  {busy && <p>Выполняется операция…</p>}</section>;
 }
