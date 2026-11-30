@@ -119,11 +119,11 @@ pub fn download_or_update_core(
                 .args(["/FI", "IMAGENAME eq winws.exe", "/FO", "CSV", "/NH"])
                 .creation_flags(0x08000000).output().map_err(|e| format!("Не удалось проверить winws через tasklist: {e}"))?;
             if !output.status.success() { return Err(format!("tasklist завершился с ошибкой: {}", output.status)); }
-            if String::from_utf8_lossy(&output.stdout).to_ascii_lowercase().contains("winws.exe") {
+            if encoding_rs::WINDOWS_1251.decode(&output.stdout).0.to_ascii_lowercase().contains("winws.exe") {
                 emit_log(&app, "Обнаружены оставшиеся winws.exe; выполняю taskkill (затрагивает все процессы с этим именем).", "warn");
                 let kill = std::process::Command::new("taskkill.exe").args(["/F", "/IM", "winws.exe"])
                     .creation_flags(0x08000000).output().map_err(|e| format!("Не удалось запустить taskkill: {e}"))?;
-                if !kill.status.success() { return Err(format!("taskkill завершился с ошибкой {}: {}", kill.status, String::from_utf8_lossy(&kill.stderr))); }
+                if !kill.status.success() { return Err(format!("taskkill завершился с ошибкой {}: {}", kill.status, encoding_rs::WINDOWS_1251.decode(&kill.stderr).0)); }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));

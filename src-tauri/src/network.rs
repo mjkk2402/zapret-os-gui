@@ -250,7 +250,7 @@ fn run(_program: &str, _args: &[&str]) -> Result<std::process::Output, String> {
     Err("Команда поддерживается только в Windows".into())
 }
 fn decode_output(bytes: &[u8]) -> String {
-    encoding_rs::IBM866.decode(bytes).0.into_owned()
+    encoding_rs::WINDOWS_1251.decode(bytes).0.into_owned()
 }
 
 fn command_error(program: &str, output: &std::process::Output) -> String {
