@@ -15,6 +15,21 @@ const IPSET_URL: &str = "https://raw.githubusercontent.com/Flowseal/zapret-disco
 const MAX_IPSET_SIZE: u64 = 16 * 1024 * 1024;
 const SERVICE: &str = "zapret";
 
+#[tauri::command]
+pub fn ping_host(host: String) -> Result<u64, String> {
+    let addr = if host.contains(':') { host } else { format!("{host}:443") };
+    let start = Instant::now();
+    TcpStream::connect_timeout(&addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("Хост не найден")?, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    Ok(start.elapsed().as_millis() as u64)
+}
+
+pub fn start_ping_monitor(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        match ping_host("1.1.1.1".into()) { Ok(ms) => { let _ = app.emit("ping-update", ms); }, Err(_) => { let _ = app.emit("ping-update", serde_json::Value::Null); } }
+    });
+}
+
 #[derive(Serialize)]
 pub struct PingResult {
     pub target: String,

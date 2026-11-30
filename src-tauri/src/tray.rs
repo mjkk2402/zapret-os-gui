@@ -1,4 +1,4 @@
-﻿use crate::zapret::ZapretState;
+use crate::zapret::ZapretState;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -41,11 +41,16 @@ pub fn shutdown<R: Runtime>(app: &AppHandle<R>) {
 }
 
 pub fn setup<R: Runtime>(app: &mut App<R>) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "tray-open", "РћС‚РєСЂС‹С‚СЊ", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "tray-quit", "Р’С‹С…РѕРґ", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "tray-open", "Открыть", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "Выход", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
     let icon = Image::from_bytes(INACTIVE_ICON)?;
-    TrayIconBuilder::with_id(TRAY_ID).icon(icon).tooltip("Zapret GUI").menu(&menu)
+    // Tauri v2 accepts the tooltip as a UTF-8 Rust String and converts it to the
+    // native wide Windows string internally. Do not pass it through ANSI/CP1251.
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(icon)
+        .tooltip(String::from("Запрет GUI"))
+        .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() { "tray-open" => show_main_window(app), "tray-quit" => app.exit(0), _ => {} })
         .on_tray_icon_event(|tray, event| { if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event { show_main_window(tray.app_handle()); } })
