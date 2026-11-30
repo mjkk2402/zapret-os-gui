@@ -23,7 +23,33 @@ pub fn run() {
         .manage(tg_proxy::TgProxyState::default())
         .setup(|app| {
             profiles::load(&app.state::<profiles::ProfilesState>());
-            app.global_shortcut().on_shortcut("CTRL+ALT+Z", move |app, _, event| { if event.state == ShortcutState::Pressed { let _ = app.emit("global-shortcut", "toggle"); } })?;
+            app.global_shortcut().on_shortcut("CTRL+ALT+Z", move |app, _, event| {
+                if event.state != ShortcutState::Pressed { return; }
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let state = app.state::<zapret::ZapretState>();
+                    let result = match zapret::get_runtime_status(state.clone()) {
+                        Ok(status) if status.active => zapret::stop_zapret(app.clone(), state),
+                        Ok(_) => {
+                            let path = match state.active_strategy.lock() {
+                                Ok(strategy) => strategy.clone(),
+                                Err(_) => { let _ = app.emit("terminal-log", serde_json::json!({"message": "?????? ????????? ?????????", "level": "error"})); return; }
+                            };
+                            match path {
+                                Some(path) if !path.trim().is_empty() => {
+                                    let _ = app.emit("terminal-log", serde_json::json!({"message": format!("??????: ?????? ????????? {path}"), "level": "info"}));
+                                    zapret::start_zapret(app.clone(), state, path)
+                                }
+                                _ => Err("????????? ?? ???????".to_string()),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        let _ = app.emit("terminal-log", serde_json::json!({"message": error, "level": "error"}));
+                    }
+                });
+            })?;
             app.global_shortcut().on_shortcut("CTRL+ALT+D", move |app, _, event| { if event.state == ShortcutState::Pressed { if let Some(window) = app.get_webview_window("main") { let _ = window.is_visible().and_then(|visible| if visible { window.hide() } else { window.show() }); } } })?;
             app.global_shortcut().on_shortcut("CTRL+ALT+S", move |app, _, event| { if event.state == ShortcutState::Pressed { let _ = app.emit("global-shortcut", "next"); } })?;
             network::start_ping_monitor(app.handle().clone());
@@ -41,6 +67,7 @@ pub fn run() {
             zapret::get_filter_state,
             zapret::set_filter_state,
             zapret::start_zapret,
+            zapret::set_active_strategy,
             zapret::stop_zapret,
             zapret::get_runtime_status,
             zapret::get_watchdog_enabled,

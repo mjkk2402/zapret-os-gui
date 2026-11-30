@@ -195,11 +195,11 @@ fn spawn_reader<R: Read + Send + 'static>(
 }
 
 fn record_chunk(app: &AppHandle, stream: Stream, bytes: &[u8], history: &Arc<Mutex<History>>) {
-    // winws.exe is a Windows console program and writes diagnostics in CP1251.
+    // Decode console output using the Windows OEM code page CP866.
     // Decode explicitly instead of treating the bytes as UTF-8 (which produces
     // mojibake for Cyrillic messages). CR is removed only at the end so normal
     // Windows lines remain neat.
-    let message = encoding_rs::WINDOWS_1251
+    let message = encoding_rs::IBM866
         .decode(bytes)
         .0
         .trim_end_matches(['\r', '\n'])

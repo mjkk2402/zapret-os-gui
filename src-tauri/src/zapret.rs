@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -16,6 +16,7 @@ pub struct ZapretState {
     pub child: Mutex<Option<Child>>,
     pub game_filter: Mutex<String>,
     pub ipset_filter: Mutex<String>,
+    pub active_strategy: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -365,7 +366,7 @@ fn expand_batch_vars(
         let end = tail.find('%').ok_or("РќРµР·Р°РІРµСЂС€С‘РЅРЅР°СЏ РїРµСЂРµРјРµРЅРЅР°СЏ BAT")?;
         let name = &tail[..end];
         let value = vars.get(&name.to_ascii_lowercase())
-            .ok_or_else(|| format!("???РќРµР·Р°РІРµСЂС€С‘РЅРЅР°СЏ РїРµСЂРµРјРµРЅРЅР°СЏ BAT: %{name}%"))?;
+            .ok_or_else(|| format!("???Незавершённая переменная BAT: %{name}%"))?;
         out.push_str(value);
         rest = &tail[end + 1..];
     }
@@ -730,7 +731,13 @@ pub fn start_zapret(
     if !file.exists() {
         return Err(format!("РЎС‚СЂР°С‚РµРіРёСЏ РЅРµ РЅР°Р№РґРµРЅР°: {strategy}"));
     }
-    let args = parse_strategy_args(&file, &root, &mode.game_filter, &mode.ipset_filter)?;
+    let mut args = parse_strategy_args(&file, &root, &mode.game_filter, &mode.ipset_filter)?;
+    // Some third-party strategy files use the GUI value `all` directly, but
+    // winws only accepts concrete port lists for --wf-tcp/--wf-udp.
+    for arg in &mut args {
+        if arg.eq_ignore_ascii_case("--wf-tcp=all") { *arg = "--wf-tcp=80,443".into(); }
+        if arg.eq_ignore_ascii_case("--wf-udp=all") { *arg = "--wf-udp=443".into(); }
+    }
     ensure_argument_lists(&lists, &args)?;
     let bin_dir = ensure_bin_dependencies(&root).map_err(|error| { log(&app, &error, "error"); error })?;
     let exe = bin_dir.join("winws.exe");
@@ -771,7 +778,8 @@ pub fn start_zapret(
         .lock()
         .map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ РїСЂРѕС†РµСЃСЃР°".to_string())? = Some(child);
     crate::tray::update_tray_icon(&app, true);
-    *state.watchdog_spec.lock().map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ watchdog".to_string())? = Some(WatchdogSpec { bin_dir, args, strategy });
+    *state.watchdog_spec.lock().map_err(|_| "РћС€РёР±РєР° СЃРѕСЃС‚РѕСЏРЅРёСЏ watchdog".to_string())? = Some(WatchdogSpec { bin_dir, args, strategy: strategy.clone() });
+    *state.active_strategy.lock().map_err(|_| "Ошибка состояния стратегии".to_string())? = Some(strategy);
     let monitor_app = app.clone();
     std::thread::spawn(move || {
         use tauri::Manager;
@@ -795,6 +803,13 @@ pub fn start_zapret(
         pid: Some(pid),
     })
 }
+#[tauri::command]
+pub fn set_active_strategy(path: String, state: State<'_, ZapretState>) -> Result<(), String> {
+    if path.trim().is_empty() { return Err("Стратегия не может быть пустой".into()); }
+    *state.active_strategy.lock().map_err(|_| "Ошибка состояния стратегии".to_string())? = Some(path);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn stop_zapret(app: AppHandle, state: State<'_, ZapretState>) -> Result<RuntimeStatus, String> {
     let _operation = state
