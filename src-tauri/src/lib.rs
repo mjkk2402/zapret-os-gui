@@ -11,17 +11,75 @@ use tauri::{Manager, Emitter};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 mod zapret;
 
+#[derive(Default)]
+struct StartupCleanup(std::sync::Mutex<Option<bool>>);
+
+// Deliver startup events only after the frontend has installed its listener.
+#[tauri::command]
+fn emit_startup_cleanup(app: tauri::AppHandle, state: tauri::State<'_, StartupCleanup>) {
+    if let Ok(mut result) = state.0.lock() {
+        if let Some(cleaned) = result.take() {
+            let _ = app.emit("terminal-log", serde_json::json!({"message": "Система: Выполнена проверка и очистка предыдущих сессий.", "level": "info"}));
+            if cleaned {
+                let _ = app.emit("terminal-log", serde_json::json!({"message": "Очищены зависшие процессы WinDivert.", "level": "ok"}));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clean_previous_session() -> bool {
+    use std::{os::windows::process::CommandExt, process::{Command, Stdio}, time::{Duration, Instant}};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    // Reserve the two mandatory 500 ms pauses. A stuck command is terminated
+    // rather than blocking startup indefinitely.
+    let command = |program: &str, args: &[&str], reserve: Duration| -> bool {
+        let mut child = match Command::new(program).args(args).creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(child) => child,
+            Err(_) => return false,
+        };
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Err(_) => break,
+                Ok(None) if Instant::now() + reserve >= deadline => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    };
+    let killed = command("taskkill", &["/F", "/IM", "winws.exe", "/T"], Duration::from_millis(1000));
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = command("sc", &["stop", "windivert"], Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(500));
+    let deleted = command("sc", &["delete", "windivert"], Duration::ZERO);
+    killed || deleted
+}
+
+#[cfg(not(windows))]
+fn clean_previous_session() -> bool { false }
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(StartupCleanup::default())
         .manage(commands::CoreState::default())
         .manage(profiles::ProfilesState::default())
         .manage(zapret::ZapretState::default())
         .manage(tg_proxy::TgProxyState::default())
         .setup(|app| {
+            let cleaned = clean_previous_session();
+            if let Ok(mut result) = app.state::<StartupCleanup>().0.lock() {
+                *result = Some(cleaned);
+            }
+            let _ = app.global_shortcut().unregister_all();
             profiles::load(&app.state::<profiles::ProfilesState>());
             app.global_shortcut().on_shortcut("CTRL+ALT+Z", move |app, _, event| {
                 if event.state != ShortcutState::Pressed { return; }
@@ -58,6 +116,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            emit_startup_cleanup,
             commands::check_core_status,
             commands::download_or_update_core,
             commands::get_strategies,

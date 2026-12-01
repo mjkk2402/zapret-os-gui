@@ -56,12 +56,19 @@ pub fn start_watchdog(app: AppHandle) {
             if let Some(process) = child.as_mut() {
                 match process.try_wait() {
                     Ok(None) => continue,
-                    Ok(Some(status)) => { log(&app, format!("Watchdog: winws PID {} Р·Р°РІРµСЂС€РёР»СЃСЏ: {status}", process.id()), "warn"); child.take(); },
+                    Ok(Some(status)) => { log(&app, format!("Watchdog: winws PID {} завершился: {status}", process.id()), "warn"); child.take(); },
                     Err(error) => { log(&app, format!("Watchdog: РѕС€РёР±РєР° РїСЂРѕРІРµСЂРєРё РїСЂРѕС†РµСЃСЃР°: {error}"), "error"); continue; }
                 }
             }
+            // После падения winws ждём, чтобы WinDivert и старый процесс успели освободиться.
+            std::thread::sleep(std::time::Duration::from_secs(3));
             if std::time::Instant::now() < next_attempt { continue; }
             next_attempt = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut kill = Command::new("taskkill.exe");
+            kill.args(["/F", "/IM", "winws.exe", "/T"]);
+            #[cfg(windows)] { use std::os::windows::process::CommandExt; kill.creation_flags(0x08000000); }
+            let _ = kill.status();
+            std::thread::sleep(std::time::Duration::from_secs(1));
             log(&app, format!("Watchdog: РїРµСЂРµР·Р°РїСѓСЃРє СЃС‚СЂР°С‚РµРіРёРё {}", spec.strategy), "warn");
             let mut command = Command::new(spec.bin_dir.join("winws.exe"));
             command.args(&spec.args).current_dir(&spec.bin_dir)
